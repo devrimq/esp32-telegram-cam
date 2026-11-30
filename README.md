@@ -8,7 +8,7 @@ AI Thinker **ESP32-CAM (OV2640 + PSRAM)** için geliştirilmiş; harici ağır T
 - **Yapışık Kare Kırpma (`realJpegLen`):** OV2640/DMA kaynaklı yapışık (2–3 kat boyutlu) JPEG karelerini ilk `FF D8 ... FF D9` bloğuna kırparak sahte alarmları ve bozuk fotoğrafları engeller.
 - **Kayan Medyan Referans + Glitch Filtresi:** Son 7 sakin karenin medyanını referans alır; `GLITCH_RATIO` (1.8×) ile anormal sürücü sıçramalarını eler, sahne kalıcı değiştiğinde referansı otomatik yeniler.
 - **3 Karelik Telegram Albümü (`sendMediaGroup`):** Hareket onaylandığında flaş LED'i yakarak 3 temiz kareyi PSRAM'e çeker, LED'i kapatır ve tek TLS isteğiyle (`WiFiClientSecure`) Telegram'a albüm olarak gönderir.
-- **Dakika Başı Albüm Sınırı:** Otomatik gönderimler dakikada en fazla 3 albümle sınırlandırılır; manuel test butonu bu sınıra takılmaz.
+- **Dakika Başı Albüm Sınırı + Uyarı Bildirimi:** Otomatik gönderimler dakikada en fazla 5 albümle sınırlandırılır; sınır dolduğunda olay sessizce kaybolmaz, pencere başına tek bir Telegram metin uyarısı gider. Manuel test butonu bu sınıra takılmaz.
 - **Canlı Web Paneli (Port 80 + Port 81):** Canlı yayın, anlık fark/referans göstergesi, kırpılan/atılan kare teşhis sayaçları ve tek tıkla manuel 3 kare test albümü butonu.
 - **NTP Zaman Damgası (UTC+3):** `pool.ntp.org` üzerinden Türkiye saati ile her albüme tarih/saat ekler.
 
@@ -53,6 +53,6 @@ AI Thinker **ESP32-CAM (OV2640 + PSRAM)** için geliştirilmiş; harici ağır T
 | `REQUIRED_CONFIRM_HITS` | `2` | Hareket onayı için gereken ardışık kare sayısı |
 | `MEDIAN_WINDOW` | `7` | Kayan medyan referans penceresi |
 | `BURST_TOTAL_SHOTS` | `3` | Telegram albümündeki fotoğraf sayısı |
-| `MAX_ALBUMS_PER_WINDOW` | `3` | 1 dakikada gönderilebilecek maks. otomatik albüm |
+| `MAX_ALBUMS_PER_WINDOW` | `5` | 1 dakikada gönderilebilecek maks. otomatik albüm |
 | `COOLDOWN_MS` | `5000UL` | Gönderim sonrası soğuma süresi (ms) |
 | `FLASH_BRIGHTNESS` | `90` | Çekim sırasındaki dahili LED parlaklığı (0–255) |

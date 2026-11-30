@@ -11,6 +11,7 @@
  *    Telegram yüklemesi sırasında cameraTask devam eder, canlı yayın donmaz.
  *  - Yapışık kareler realJpegLen() ile ilk JPEG'e kırpılır.
  *  - Sürekli kayan medyan referans + GLITCH_RATIO + dakika başı albüm sınırı.
+ *  - Sınır dolunca olay sessizce kaybolmaz: pencere başına tek bir metin bildirimi gider.
  *
  * secrets.h içinde tanımlı olmalı:
  *   #define WIFI_SSID      "..."
@@ -58,7 +59,7 @@ IPAddress secondaryDNS(1, 1, 1, 1);
 #define BURST_TOTAL_SHOTS       3
 #define BURST_INTERVAL_MS       400UL
 #define COOLDOWN_MS             5000UL
-#define MAX_ALBUMS_PER_WINDOW   3        // Bu pencerede en fazla bu kadar otomatik albüm
+#define MAX_ALBUMS_PER_WINDOW   5        // Bu pencerede en fazla bu kadar otomatik albüm
 #define ALBUM_WINDOW_MS         60000UL  // 1 dakika
 
 // --- AI THINKER ESP32-CAM PİNLERİ ---
@@ -120,6 +121,7 @@ uint32_t sentAlbumCount = 0;
 uint32_t skippedAlbumCount = 0;
 unsigned long albumTimes[MAX_ALBUMS_PER_WINDOW] = {0};
 int albumTimesIdx = 0;
+bool limitNoticeSent = false;
 unsigned long lastWifiCheckMs = 0;
 
 // ---------------------------------------------------------------------------
@@ -368,6 +370,60 @@ void startStreamServer() {
 }
 
 // ---------------------------------------------------------------------------
+// Telegram: JSON metin kaçışı
+// ---------------------------------------------------------------------------
+
+static String jsonEscape(const char* s) {
+  String out = String(s);
+  out.replace("\\", "\\\\");
+  out.replace("\"", "\\\"");
+  out.replace("\n", "\\n");
+  return out;
+}
+
+// Yanıtın HTTP durum satırını bekleyip 200 olup olmadığını döndürür
+static bool readTelegramOk(WiFiClientSecure& client) {
+  unsigned long t0 = millis();
+  while (client.connected() && !client.available() && millis() - t0 < 15000) {
+    esp_task_wdt_reset();
+    delay(25);
+  }
+  String statusLine = client.available() ? client.readStringUntil('\n') : "";
+  bool ok = statusLine.startsWith("HTTP/1.1 200") || statusLine.startsWith("HTTP/1.0 200");
+  if (!ok) Serial.printf("[UYARI] Telegram yaniti: '%s'\n", statusLine.c_str());
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Telegram metin mesajı (sendMessage)
+// ---------------------------------------------------------------------------
+
+bool sendTextToTelegram(const char* text) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(10000);
+
+  if (!client.connect("api.telegram.org", 443)) {
+    Serial.println("[HATA] Telegram sunucusuna baglanilamadi (metin).");
+    return false;
+  }
+
+  String body = "{\"chat_id\":\"" + String(TELEGRAM_CHAT) + "\",\"text\":\"" + jsonEscape(text) + "\"}";
+
+  client.printf("POST /bot%s/sendMessage HTTP/1.1\r\n", TELEGRAM_TOKEN);
+  client.print("Host: api.telegram.org\r\n");
+  client.print("Connection: close\r\n");
+  client.print("Content-Type: application/json\r\n");
+  client.printf("Content-Length: %u\r\n\r\n", (unsigned)body.length());
+  client.print(body);
+
+  bool ok = readTelegramOk(client);
+  client.stop();
+  if (ok) Serial.println("[OK] Metin bildirimi gonderildi.");
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
 // Telegram albüm gönderimi (sendMediaGroup)
 // ---------------------------------------------------------------------------
 
@@ -381,10 +437,7 @@ bool sendAlbumToTelegram(uint8_t** bufs, size_t* lens, int count, const char* ca
     return false;
   }
 
-  String escCap = String(caption);
-  escCap.replace("\\", "\\\\");
-  escCap.replace("\"", "\\\"");
-  escCap.replace("\n", "\\n");
+  String escCap = jsonEscape(caption);
 
   String mediaJson = "[";
   for (int i = 0; i < count; i++) {
@@ -441,20 +494,9 @@ bool sendAlbumToTelegram(uint8_t** bufs, size_t* lens, int count, const char* ca
   }
   client.print(tail);
 
-  unsigned long t0 = millis();
-  while (client.connected() && !client.available() && millis() - t0 < 15000) {
-    esp_task_wdt_reset();
-    delay(25);
-  }
-  String statusLine = client.available() ? client.readStringUntil('\n') : "";
-  bool ok = statusLine.startsWith("HTTP/1.1 200") || statusLine.startsWith("HTTP/1.0 200");
+  bool ok = readTelegramOk(client);
   client.stop();
-
-  if (ok) {
-    Serial.println("[OK] Album Telegram'a gonderildi.");
-  } else {
-    Serial.printf("[UYARI] Telegram yaniti: '%s'\n", statusLine.c_str());
-  }
+  if (ok) Serial.println("[OK] Album Telegram'a gonderildi.");
   return ok;
 }
 
@@ -480,11 +522,27 @@ void recordAlbumTime() {
 void executeBurstCaptureAndSend(bool manual, int diffVal, int threshVal) {
   if (isCapturingBurst) return;
 
-  if (!manual && !albumRateAllows()) {
-    skippedAlbumCount++;
-    Serial.println("[SINIR] Dakikalik album sinirina ulasildi, gonderim atlandi.");
-    cooldownUntilMs = millis() + COOLDOWN_MS;
-    return;
+  if (!manual) {
+    if (!albumRateAllows()) {
+      skippedAlbumCount++;
+      Serial.println("[SINIR] Dakikalik album sinirina ulasildi, gonderim atlandi.");
+      cooldownUntilMs = millis() + COOLDOWN_MS;
+
+      // Pencere başına tek metin bildirimi: olay sessizce kaybolmasın
+      if (!limitNoticeSent) {
+        char timeStr[32];
+        getFormattedTimeBuf(timeStr, sizeof(timeStr));
+        char msg[220];
+        snprintf(msg, sizeof(msg),
+                 "⚠️ ZED Ofis Kapısı\n🕒 %s\nYoğun hareket: dakikalık albüm sınırı (%d) doldu, "
+                 "sonraki olaylar 1 dk içinde fotoğrafsız atlanacak.",
+                 timeStr, MAX_ALBUMS_PER_WINDOW);
+        if (sendTextToTelegram(msg)) limitNoticeSent = true;
+        cooldownUntilMs = millis() + COOLDOWN_MS;
+      }
+      return;
+    }
+    limitNoticeSent = false; // pencere boşaldı, bir sonraki sınırda yine bildirilsin
   }
 
   isCapturingBurst = true;
@@ -546,8 +604,9 @@ void executeBurstCaptureAndSend(bool manual, int diffVal, int threshVal) {
 
   setFlashLed(false);
 
-  // Kamerayı hemen cameraTask'a geri ver; Telegram yüklenirken canlı yayın aksın
-  refResetRequested = true;
+  // Kamerayı hemen cameraTask'a geri ver; Telegram yüklenirken canlı yayın aksın.
+  // Referans SIFIRLANMAZ: LED'li kareler cameraTask duraklatıldığı için referansa
+  // hiç girmedi; soğuma süresince kayan medyan sahneyi kendisi takip eder.
   cooldownUntilMs = millis() + COOLDOWN_MS;
   pauseCamTask = false;
 
